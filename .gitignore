@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+build/
+dist/
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.loop-ledger/
+loop-ledger-comment.md
+loop-ledger.sarif
+loop-ledger-result.json
+.keep
+.env
+.DS_Store
