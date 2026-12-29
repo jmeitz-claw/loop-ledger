@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=77.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "loop-ledger"
+version = "1.0.0"
+description = "Free offline analyzer for agent loops, retry storms, ping-pong handoffs, duplicate work and wasted tokens (LoopLedger Lite)."
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Jon Meitz" }]
+dependencies = []
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Environment :: Console",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3 :: Only",
+]
+
+[project.scripts]
+loop-ledger = "loop_ledger_lite.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/jmeitz-claw/loop-ledger"
+Repository = "https://github.com/jmeitz-claw/loop-ledger"
+Issues = "https://github.com/jmeitz-claw/loop-ledger/issues"
+Gumroad = "https://meitzcraft7.gumroad.com/l/kjlksu"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["loop_ledger_lite*"]
