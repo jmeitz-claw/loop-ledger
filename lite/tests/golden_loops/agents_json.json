@@ -1,0 +1,26 @@
+[
+ {
+  "agent": "coder|<b>\u202e",
+  "steps": 4,
+  "tokens": 32,
+  "waste_step_pct": 75.0,
+  "wasted_steps": 3,
+  "wasted_tokens": 24
+ },
+ {
+  "agent": "planner",
+  "steps": 2,
+  "tokens": 16,
+  "waste_step_pct": 0.0,
+  "wasted_steps": 0,
+  "wasted_tokens": 0
+ },
+ {
+  "agent": "tester",
+  "steps": 2,
+  "tokens": 16,
+  "waste_step_pct": 0.0,
+  "wasted_steps": 0,
+  "wasted_tokens": 0
+ }
+]

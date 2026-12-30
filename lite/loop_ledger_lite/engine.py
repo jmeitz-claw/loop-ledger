@@ -23,9 +23,16 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from .trace_parsers import ParsedTrace, TraceStep, parse_trace_file, parse_trace_text
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 
-PATTERNS = ("step_repetition", "retry_storm", "ping_pong_handoff", "duplicate_work", "missed_termination")
+PATTERNS = ("step_repetition", "retry_storm", "ping_pong_handoff", "duplicate_work", "missed_termination",
+            "repeated_call", "call_cycle")
+
+# Loop patterns that fail the gate on their own, independent of the waste budget.
+LOOP_PATTERNS = ("repeated_call", "call_cycle")
+# Interactive control inputs (terminal interrupts) are legitimately repeated.
+_CONTROL_INPUTS = {"c-c", "c-d", "c-z", "ctrl-c", "ctrl+c"}
+
 
 EXIT_PASS = 0
 EXIT_WARN = 1
@@ -297,6 +304,70 @@ def _finding(pattern: str, steps: Sequence[int], wasted: Iterable[int], detail: 
     return f
 
 
+def _mutation_prefix(steps: List[TraceStep]) -> List[int]:
+    """prefix[k] = number of mutating steps among steps[:k]; makes 'mutation in range' checks O(1)."""
+    pref = [0] * (len(steps) + 1)
+    for k, s in enumerate(steps):
+        pref[k + 1] = pref[k] + (1 if is_mutation(s) else 0)
+    return pref
+
+
+def _mutated_in(pref: List[int], n: int, lo: int, hi: int) -> bool:
+    """Same answer as any(is_mutation(steps[k]) for k in range(lo, hi)), clamped to the list."""
+    lo = max(lo, 0)
+    hi = min(hi, n)
+    return hi > lo and pref[hi] > pref[lo]
+
+
+
+_ANSI_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]|\x1b\[[0-?]*[ -/]*[@-~]")
+_UNSAFE_RE = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+
+
+_ESC_TXT = r"(?:\\u001b|\\x1b|\\033|\\e)"
+_ANSI_TXT_RE = re.compile("(?i)" + _ESC_TXT + r"(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*?(?:\\u0007|\\x07|\x07)|[@-Z\\-_])")
+_BIDI_TXT_RE = re.compile(r"(?i)\\u(?:061c|200[ef]|202[a-e]|206[6-9])")
+
+
+def _strip_unsafe(text: Any) -> str:
+    """Remove ANSI sequences and control/bidi characters from text printed to the terminal."""
+    s = _ANSI_RE.sub("", str(text))
+    return _UNSAFE_RE.sub("", s)
+
+
+def safe_preview(text: Any, limit: int = 80, markdown: bool = False) -> str:
+    """Short single-line preview of trace-controlled text: ANSI sequences and control/bidi
+    characters removed; optionally HTML- and markdown-escaped for PR comments."""
+    s = str(text)
+    s = _ANSI_TXT_RE.sub("", s)
+    s = _BIDI_TXT_RE.sub("", s)
+    s = _ANSI_RE.sub("", s)
+    s = _UNSAFE_RE.sub("", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    if len(s) > limit:
+        s = s[:limit - 3] + "..."
+    if markdown:
+        s = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        for ch in "\\`*_{}[]()#+-.!|~":
+            s = s.replace(ch, "\\" + ch)
+    return s
+
+
+def _args_preview(step: TraceStep, limit: int = 80) -> str:
+    args = step.tool_args
+    try:
+        blob = json.dumps(args, sort_keys=True, ensure_ascii=False, default=str) if not isinstance(args, str) else args
+    except (TypeError, ValueError):
+        blob = str(args)
+    return safe_preview(blob, limit)
+
+
+LOOP_FIXES = {
+    "repeated_call": "cache the result or stop the agent after the first identical call (add a repeat guard or lower the retry limit)",
+    "call_cycle": "break the cycle: add a termination condition or stop alternating between these calls",
+}
+
+
 def _tool_steps(steps: List[TraceStep]) -> List[TraceStep]:
     return [s for s in steps if s.tool_name and s.kind in ("tool_call", "handoff")]
 
@@ -324,8 +395,11 @@ def detect_step_repetition(steps: List[TraceStep], min_repeats: int = 3) -> List
             order.append(sig)
         groups[sig].append(s)
 
+    _pref = _mutation_prefix(steps)
+    _n = len(steps)
+
     def mutated_between(i: int, j: int) -> bool:
-        return any(is_mutation(steps[k]) for k in range(i + 1, j))
+        return _mutated_in(_pref, _n, i + 1, j)
 
     for sig in order:
         occ = groups[sig]
@@ -410,7 +484,120 @@ def _detect_cycles(steps: List[TraceStep], tools: List[TraceStep], max_period: i
                             "cycle of %d calls repeated %d times with identical results" % (p, reps),
                             [s.agent_id for s in span], confidence="medium",
                             extra={"cycle_period": p, "repeat_count": reps,
-                                   "tool": ", ".join(sorted(set(s.tool_name or "?" for s in span[:p])))}))
+                                   "tool": ", ".join(sorted(set(s.tool_name or "?" for s in span[:p]))),
+                                   "args_preview": " -> ".join("%s %s" % (s.tool_name or "?", _args_preview(s, 40)) for s in span[:p])}))
+        i += p * reps
+    return out
+
+
+def _loop_key(step: TraceStep) -> str:
+    """Call signature with whitespace runs collapsed (near-identical calls compare equal)."""
+    return re.sub(r"\s+", " ", call_signature(step)).strip()
+
+
+def _is_control_input(step: TraceStep) -> bool:
+    cmd = (command_of(step) or "").strip().lower()
+    if cmd in _CONTROL_INPUTS:
+        return True
+    args = step.tool_args
+    return isinstance(args, dict) and str(args.get("command", "")).strip().lower() in _CONTROL_INPUTS
+
+
+def detect_repeated_loops(steps: List[TraceStep], min_repeats: int = 3, max_period: int = 4,
+                         min_cycles: int = 3) -> List[Dict[str, Any]]:
+    """Exact or near-identical repeated calls, and repeated call cycles, judged on the calls alone.
+
+    Unlike step_repetition this does not depend on tool results (which can be paired loosely or
+    truncated differently between identical calls) and its findings fail the gate regardless of
+    the waste budget. A run is legitimate, and not reported, when the arguments differ only in
+    pagination fields, or when a mutation happened between two occurrences and the repeated call
+    is read-only (for example re-reading a file after an edit). Interactive control inputs such as
+    C-c are ignored. Findings carry no wasted steps, so waste accounting is unchanged.
+    """
+    tools = [s for s in _tool_steps(steps) if (s.tool_name or "").lower() not in TERMINAL_TOOLS
+             and not _is_control_input(s)]
+    keys = [_loop_key(s) for s in tools]
+    n = len(tools)
+    out: List[Dict[str, Any]] = []
+    _pref = _mutation_prefix(steps)
+    _n = len(steps)
+
+    def legit(i: int, j: int) -> bool:
+        a, b = tools[i], tools[j]
+        if _pagination_only_difference(a, b):
+            return True
+        if _mutated_in(_pref, _n, a.step_index + 1, b.step_index) and not is_mutation(b):
+            return True
+        # a changed observation (polling that progresses, a retry that then succeeds) is not a loop
+        if a.tool_result is not None and b.tool_result is not None and _result_hash(a) != _result_hash(b):
+            return True
+        return False
+
+    covered: Set[int] = set()
+    i = 0
+    while i < n:
+        j = i + 1
+        while j < n and keys[j] == keys[i] and not legit(j - 1, j):
+            j += 1
+        if j - i >= max(2, min_repeats):
+            run = tools[i:j]
+            idxs = [s.step_index for s in run]
+            label = run[0].tool_name or "?"
+            exact = len(set(call_signature(s) for s in run)) == 1
+            out.append(_finding("repeated_call", idxs, [],
+                                "%s called %d times in a row with %s arguments and no intervening change" % (
+                                    label, len(run), "identical" if exact else "near-identical"),
+                                [s.agent_id for s in run],
+                                extra={"tool": label, "repeat_count": len(run), "near_identical": not exact,
+                                       "args_preview": _args_preview(run[0])}))
+            covered.update(range(i, j))
+            i = j
+            continue
+        i += 1
+
+    i = 0
+    while i < n:
+        best = None
+        for p in range(2, max_period + 1):
+            if i + p * min_cycles > n:
+                continue
+            block = keys[i:i + p]
+            if len(set(block)) < 2:
+                continue
+            reps = 1
+            while i + (reps + 1) * p <= n and keys[i + reps * p:i + (reps + 1) * p] == block:
+                reps += 1
+            if reps >= min_cycles:
+                span_idx = set(range(i, i + p * reps))
+                if span_idx & covered:
+                    continue
+                # legitimate if corresponding calls are pagination-only or separated by a mutation
+                ok = True
+                for a in range(i, i + p * (reps - 1)):
+                    b = a + p
+                    if _pagination_only_difference(tools[a], tools[b]):
+                        continue
+                    if _mutated_in(_pref, _n, tools[a].step_index + 1, tools[b].step_index) \
+                            and not is_mutation(tools[b]):
+                        continue
+                    ok = False
+                    break
+                if ok:
+                    continue
+                best = (p, reps)
+                break
+        if best is None:
+            i += 1
+            continue
+        p, reps = best
+        span = tools[i:i + p * reps]
+        idxs = [s.step_index for s in span]
+        out.append(_finding("call_cycle", idxs, [],
+                            "cycle of %d calls repeated %d times with the same arguments" % (p, reps),
+                            [s.agent_id for s in span],
+                            extra={"cycle_period": p, "repeat_count": reps,
+                                   "tool": ", ".join(sorted(set(s.tool_name or "?" for s in span[:p]))),
+                                   "args_preview": " -> ".join("%s %s" % (s.tool_name or "?", _args_preview(s, 40)) for s in span[:p])}))
         i += p * reps
     return out
 
@@ -477,6 +664,8 @@ def _handoff_sequence(steps: List[TraceStep]) -> List[Tuple[int, str, str]]:
 
 
 def detect_ping_pong(steps: List[TraceStep], min_handoffs: int = 3) -> List[Dict[str, Any]]:
+    _pref = _mutation_prefix(steps)
+    _n = len(steps)
     events = _handoff_sequence(steps)
     findings: List[Dict[str, Any]] = []
     n = len(events)
@@ -510,7 +699,7 @@ def detect_ping_pong(steps: List[TraceStep], min_handoffs: int = 3) -> List[Dict
                     continue
                 start_step = sub[0][0]
                 end_step = sub[-1][0]
-                progressed = any(is_mutation(steps[x]) for x in range(start_step, min(end_step + 1, len(steps))))
+                progressed = _mutated_in(_pref, _n, start_step, min(end_step + 1, len(steps)))
                 if progressed:
                     continue
                 best_end = end
@@ -731,12 +920,23 @@ def _token_source(steps: List[TraceStep]) -> str:
     return "mixed"
 
 
+def _pct(part: int, whole: int) -> float:
+    """Percentage that stays finite for arbitrarily large integer token counts."""
+    if not whole:
+        return 0.0
+    try:
+        return round(100.0 * part / whole, 2)
+    except OverflowError:
+        return round(100 * part / whole, 2)  # integer arithmetic, no float conversion
+
+
 def analyze_steps(steps: List[TraceStep], source: Optional[str] = None, fmt: Optional[str] = None,
                   warnings: Optional[List[Any]] = None, metadata: Optional[Dict[str, Any]] = None,
                   min_repeats: int = 3, min_failures: int = 3) -> Dict[str, Any]:
     findings: List[Dict[str, Any]] = []
     findings += detect_retry_storms(steps, min_failures=min_failures)
     findings += detect_step_repetition(steps, min_repeats=min_repeats)
+    findings += detect_repeated_loops(steps, min_repeats=min_repeats)
     findings += detect_ping_pong(steps)
     findings += detect_duplicate_work(steps)
     findings += detect_missed_termination(steps)
@@ -762,7 +962,26 @@ def analyze_steps(steps: List[TraceStep], source: Optional[str] = None, fmt: Opt
     wasted_steps = len([x for x in claimed if 0 <= x < len(steps) and steps[x].role == "assistant"])
     wasted_tokens = sum(tok.get(x, 0) for x in claimed)
     agents = sorted(set(s.agent_id for s in action_steps))
+    by_agent: Dict[str, Dict[str, Any]] = {}
+    for s in action_steps:
+        a = by_agent.setdefault(s.agent_id, {"agent": s.agent_id, "steps": 0, "tokens": 0,
+                                            "wasted_steps": 0, "wasted_tokens": 0})
+        a["steps"] += 1
+        a["tokens"] += s.tokens
+    claimed_set = set(claimed)
+    for x in sorted(claimed_set):
+        if 0 <= x < len(steps) and steps[x].role == "assistant":
+            a = by_agent.get(steps[x].agent_id)
+            if a is not None:
+                a["wasted_steps"] += 1
+                a["wasted_tokens"] += tok.get(x, 0)
+    agents_waste = []
+    for a in by_agent.values():
+        a["waste_step_pct"] = round(100.0 * a["wasted_steps"] / a["steps"], 2) if a["steps"] else 0.0
+        agents_waste.append(a)
+    agents_waste.sort(key=lambda a: (-a["wasted_steps"], -a["wasted_tokens"], a["agent"]))
     return {
+        "agents_waste": agents_waste,
         "tool": "loop-ledger",
         "version": __version__,
         "source": source,
@@ -777,7 +996,7 @@ def analyze_steps(steps: List[TraceStep], source: Optional[str] = None, fmt: Opt
         "wasted_steps": wasted_steps,
         "wasted_tokens": wasted_tokens,
         "waste_step_pct": round(100.0 * wasted_steps / total_steps, 2) if total_steps else 0.0,
-        "waste_token_pct": round(100.0 * wasted_tokens / total_tokens, 2) if total_tokens else 0.0,
+        "waste_token_pct": _pct(wasted_tokens, total_tokens),
         "patterns": per_pattern,
         "pattern_counts": {p: per_pattern[p]["findings"] for p in PATTERNS},
         "findings": findings,
@@ -835,7 +1054,7 @@ def summarize_results(results: List[Dict[str, Any]]) -> Dict[str, Any]:
         "waste_step_pct": round(100.0 * wasted_steps / total_steps, 2) if total_steps else 0.0,
         "total_tokens": total_tokens,
         "wasted_tokens": wasted_tokens,
-        "waste_token_pct": round(100.0 * wasted_tokens / total_tokens, 2) if total_tokens else 0.0,
+        "waste_token_pct": _pct(wasted_tokens, total_tokens),
         "token_source": sources.pop() if len(sources) == 1 else ("mixed" if sources else "estimated"),
         "patterns": pats,
         "parse_warnings": sum(len(r["parse_warnings"]) for r in results),
@@ -878,7 +1097,17 @@ def evaluate_budget(result: Dict[str, Any], max_waste_pct: Optional[float] = Non
             violations.append("%s %.2f exceeds limit %s" % (name, float(value), limit))
         elif limit > 0 and value >= warn_ratio * limit and value > 0:
             warnings.append("%s %.2f is at or above %d%% of limit %s" % (name, float(value), int(warn_ratio * 100), limit))
+    for name, limit in (("max_waste_pct", max_waste_pct), ("max_wasted_steps", max_wasted_steps),
+                        ("max_wasted_tokens", max_wasted_tokens)):
+        if limit is None:
+            continue
+        if isinstance(limit, float) and (limit != limit or limit in (float("inf"), float("-inf"))):
+            raise ValueError("%s must be a finite number, got %s" % (name, limit))
+        if limit < 0:
+            raise ValueError("%s must not be negative, got %s" % (name, limit))
     fail_patterns = [p.strip() for p in (fail_on_pattern or []) if p and p.strip()]
+    if any(p.strip().lower() == "loops" for p in fail_patterns):
+        fail_patterns = [p for p in fail_patterns if p.strip().lower() != "loops"] + list(LOOP_PATTERNS)
     for p in fail_patterns:
         if p not in PATTERNS:
             raise ValueError("unknown pattern %r (choose from %s)" % (p, ", ".join(PATTERNS)))
@@ -909,7 +1138,7 @@ def format_ledger(result: Dict[str, Any]) -> str:
     lines = []
     lines.append("LoopLedger v%s  %s" % (__version__, result.get("source") or ""))
     lines.append("format: %s | agents: %s | steps: %d | tool calls: %d | tokens: %d (%s)" % (
-        result.get("format"), ", ".join(result.get("agents") or []) or "-", result["total_steps"],
+        result.get("format"), _strip_unsafe(", ".join(result.get("agents") or [])) or "-", result["total_steps"],
         result["tool_calls"], result["total_tokens"], result["token_source"]))
     lines.append("wasted steps: %d (%.2f%%) | wasted tokens: %d (%.2f%%)" % (
         result["wasted_steps"], result["waste_step_pct"], result["wasted_tokens"], result["waste_token_pct"]))
@@ -918,12 +1147,24 @@ def format_ledger(result: Dict[str, Any]) -> str:
     for p in PATTERNS:
         c = result["patterns"][p]
         lines.append("%-20s %8d %13d %14d" % (p, c["findings"], c["wasted_steps"], c["wasted_tokens"]))
+    aw = result.get("agents_waste") or []
+    if len([a for a in aw if a["agent"] != "user"]) > 1:
+        lines.append("")
+        lines.append("waste by agent:")
+        lines.append("  %-24s %6s %8s %13s %9s" % ("agent", "steps", "wasted", "wasted_tokens", "waste%"))
+        for a in aw:
+            lines.append("  %-24s %6d %8d %13d %8.2f%%" % (
+                _strip_unsafe(a["agent"])[:24], a["steps"], a["wasted_steps"], a["wasted_tokens"], a["waste_step_pct"]))
     if result["findings"]:
         lines.append("")
         lines.append("findings:")
         for f in result["findings"]:
             lines.append("  [%s] steps %s-%s  wasted %d  %s" % (
-                f["pattern"], f["step_start"], f["step_end"], f["wasted_step_count"], f["detail"]))
+                f["pattern"], f["step_start"], f["step_end"], f["wasted_step_count"], _strip_unsafe(f["detail"])))
+            if f["pattern"] in LOOP_PATTERNS:
+                lines.append("      tool: %s | args: %s | repeated: %s" % (
+                    safe_preview(f.get("tool", "?")), safe_preview(f.get("args_preview", "")), f.get("repeat_count", "?")))
+                lines.append("      fix: %s" % LOOP_FIXES[f["pattern"]])
     if result.get("parse_warnings"):
         lines.append("")
         lines.append("parse warnings: %d" % len(result["parse_warnings"]))
@@ -940,3 +1181,92 @@ def format_ledger(result: Dict[str, Any]) -> str:
         for v in b["warnings"]:
             lines.append("  WARN: " + v)
     return "\n".join(lines) + "\n"
+
+
+class BaselineError(ValueError):
+    pass
+
+
+def _guard_read_path(path):
+    """Refuse a relative baseline path that resolves outside the current directory."""
+    p = os.fspath(path)
+    if os.path.isabs(p):
+        return
+    root = os.path.realpath(os.getcwd())
+    target = os.path.realpath(os.path.abspath(p))
+    if target != root and not target.startswith(root + os.sep):
+        raise BaselineError("baseline path %r resolves outside the current directory" % p)
+
+
+def load_baseline(path):
+    """Read a saved ledger JSON (analyze --out / ci-check --json-out) and return its metrics."""
+    _guard_read_path(path)
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = fh.read()
+    except FileNotFoundError:
+        raise BaselineError("baseline file not found: %s" % path)
+    except IsADirectoryError:
+        raise BaselineError("baseline path is a directory: %s" % path)
+    except OSError as exc:
+        raise BaselineError("cannot read baseline %s: %s" % (path, exc))
+    except UnicodeDecodeError:
+        raise BaselineError("baseline %s is not UTF-8 JSON" % path)
+    try:
+        obj = json.loads(data)
+    except (ValueError, RecursionError):
+        raise BaselineError("baseline %s is not valid JSON" % path)
+    if isinstance(obj, dict) and isinstance(obj.get("summary"), dict) and "results" in obj:
+        obj = obj["summary"]
+    if isinstance(obj, list) and len(obj) == 1:
+        obj = obj[0]
+    if not isinstance(obj, dict) or "wasted_steps" not in obj:
+        raise BaselineError("baseline %s is not a LoopLedger ledger (missing wasted_steps)" % path)
+    if "tool" in obj and obj.get("tool") != "loop-ledger":
+        raise BaselineError("baseline %s was written by a different tool (%r), not LoopLedger" % (path, obj.get("tool")))
+    def _num(v):
+        return isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and v >= 0 and v != float("inf")
+    for key in ("wasted_steps", "wasted_tokens", "waste_step_pct"):
+        if key in obj and not _num(obj[key]):
+            raise BaselineError("baseline %s has an invalid %s (%r); expected a non-negative number" % (path, key, obj[key]))
+    pats = obj.get("patterns")
+    if not isinstance(pats, dict):
+        raise BaselineError("baseline %s has no patterns object; cannot compare loop findings (schema mismatch)" % path)
+    for lp in LOOP_PATTERNS:
+        v = pats.get(lp)
+        if isinstance(v, dict):
+            v = v.get("findings", 0)
+        if v is not None and not _num(v):
+            raise BaselineError("baseline %s has an invalid %s finding count (%r)" % (path, lp, v))
+    if "version" in obj and not isinstance(obj.get("version"), str):
+        raise BaselineError("baseline %s has an invalid version (%r)" % (path, obj.get("version")))
+    return obj
+
+
+def _loop_count(obj):
+    pats = obj.get("patterns") or {}
+    n = 0
+    for lp in LOOP_PATTERNS:
+        v = pats.get(lp) if isinstance(pats, dict) else None
+        if isinstance(v, dict):
+            n += int(v.get("findings") or 0)
+        elif isinstance(v, int):
+            n += v
+    return n
+
+
+def compare_baseline(current, baseline):
+    """Return (regressions, improvements) comparing waste and loop findings with a baseline."""
+    regs, imps = [], []
+    for key in ("wasted_steps", "wasted_tokens", "waste_step_pct"):
+        cur, base = current.get(key, 0) or 0, baseline.get(key, 0) or 0
+        if cur > base:
+            regs.append("%s grew from %s to %s versus baseline" % (key, base, cur))
+        elif cur < base:
+            imps.append("%s fell from %s to %s versus baseline" % (key, base, cur))
+    cl, bl = _loop_count(current), _loop_count(baseline)
+    if cl > bl:
+        regs.append("repeated-call/cycle findings grew from %d to %d versus baseline" % (bl, cl))
+    elif cl < bl:
+        imps.append("repeated-call/cycle findings fell from %d to %d versus baseline" % (bl, cl))
+    return regs, imps

@@ -1,0 +1,5 @@
+waste by agent:
+  agent                     steps   wasted wasted_tokens    waste%
+  coder|<b>                     4        3            24    75.00%
+  planner                       2        0             0     0.00%
+  tester                        2        0             0     0.00%

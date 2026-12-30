@@ -52,7 +52,7 @@ class TraceStep:
 
     @property
     def tokens(self) -> int:
-        return int(self.tokens_in or 0) + int(self.tokens_out or 0)
+        return max(0, int(self.tokens_in or 0)) + max(0, int(self.tokens_out or 0))
 
 
 @dataclass
@@ -146,7 +146,7 @@ def _maybe_json(value: Any) -> Any:
         if s[:1] in ("{", "["):
             try:
                 return json.loads(s)
-            except ValueError:
+            except (ValueError, RecursionError):
                 return value
     return value
 
@@ -820,8 +820,8 @@ def _parse_jsonl(text: str, warnings: List[ParseWarning]) -> List[Any]:
             continue
         try:
             records.append(json.loads(line))
-        except ValueError as exc:
-            warnings.append(ParseWarning("line %d" % n, "malformed JSON line skipped: %s" % exc))
+        except (ValueError, RecursionError) as exc:
+            warnings.append(ParseWarning("line %d" % n, "nested too deeply: JSON line skipped" if isinstance(exc, RecursionError) else "malformed JSON line skipped: %s" % exc))
     return records
 
 
@@ -835,7 +835,7 @@ def parse_trace_text(text: str, fmt: Optional[str] = None, source: Optional[str]
         return p
     try:
         obj = json.loads(stripped)
-    except ValueError:
+    except (ValueError, RecursionError):
         obj = None
         whole_ok = False
     else:
@@ -859,11 +859,140 @@ def parse_trace_text(text: str, fmt: Optional[str] = None, source: Optional[str]
 
 
 def parse_trace_file(path: str, fmt: Optional[str] = None) -> ParsedTrace:
+    # Pass 1: is the whole file one JSON document? (same rule as parse_trace_text)
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as fh:
-            text = fh.read()
+        status, obj = _whole_json_probe(path)
+        whole_ok = status == "whole"
     except OSError as exc:
         p = ParsedTrace(source=path)
         p.warn("file", "cannot read file: %s" % exc)
         return p
-    return parse_trace_text(text, fmt, source=path)
+    if whole_ok:
+        return parse_trace_obj(obj, fmt, source=path)
+    # Pass 2: JSONL (or garbage / empty). Empty and whitespace-only input keep the old message.
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            head = fh.read(4096)
+            if not head.strip("\ufeff").strip() and not fh.read(1):
+                rest_blank = True
+                while rest_blank:
+                    more = fh.read(1 << 16)
+                    if not more:
+                        break
+                    rest_blank = not more.strip()
+                if rest_blank:
+                    p = ParsedTrace(source=path)
+                    p.warn("root", "empty input")
+                    return p
+        return _parse_trace_file_streaming(path, fmt)
+    except OSError as exc:
+        p = ParsedTrace(source=path)
+        p.warn("file", "cannot read file: %s" % exc)
+        return p
+
+
+_LINE_BREAKS = "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+
+
+def _iter_lines(fh: Any, chunk_size: int = 1 << 16) -> Iterable[str]:
+    """Yield lines like str.splitlines() without holding the whole file in memory."""
+    buf = ""
+    pending_cr = False
+    while True:
+        chunk = fh.read(chunk_size)
+        if not chunk:
+            break
+        if pending_cr:
+            if chunk.startswith("\n"):
+                chunk = chunk[1:]
+            pending_cr = False
+        if chunk.endswith("\r"):
+            pending_cr = True
+            chunk = chunk[:-1]
+        buf += chunk
+        start = 0
+        i = 0
+        n = len(buf)
+        while i < n:
+            c = buf[i]
+            if c in _LINE_BREAKS:
+                yield buf[start:i]
+                if c == "\r" and i + 1 < n and buf[i + 1] == "\n":
+                    i += 1
+                start = i + 1
+            i += 1
+        buf = buf[start:]
+    if buf:
+        yield buf
+
+
+def _parse_trace_file_streaming(path: str, fmt: Optional[str]) -> ParsedTrace:
+    """JSONL path: parse one line at a time. Caller has checked the file is not one JSON document."""
+    warnings: List[ParseWarning] = []
+    records: List[Any] = []
+    first = True
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        for n, line in enumerate(_iter_lines(fh), 1):
+            if first:
+                first = False
+                if line.startswith("\ufeff"):
+                    line = line[1:]
+            if not line.strip():
+                continue
+            try:
+                records.append(json.loads(line))
+            except (ValueError, RecursionError) as exc:
+                warnings.append(ParseWarning("line %d" % n, "nested too deeply: JSON line skipped" if isinstance(exc, RecursionError) else "malformed JSON line skipped: %s" % exc))
+    if not records:
+        p = ParsedTrace(source=path)
+        p.warnings.extend(warnings)
+        p.warn("root", "input is neither JSON nor JSONL")
+        return p
+    if fmt is None:
+        fmt = detect_format(records)
+        if fmt == "unknown" and all(isinstance(r, dict) and "role" in r for r in records):
+            fmt = "chat_messages"
+    p = parse_trace_obj(records, fmt, path)
+    p.warnings = warnings + p.warnings
+    return p
+
+
+def _whole_json_probe(path: str):
+    """Decide whether the file is one JSON document without reading a JSONL file fully.
+    Returns (status, obj): status 'whole', 'other' (JSONL/invalid) or 'blank'."""
+    dec = json.JSONDecoder()
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        buf = fh.read(1 << 16)
+        if buf.startswith("\ufeff"):
+            buf = buf[1:]
+        start = len(buf) - len(buf.lstrip())
+        eof = False
+        while True:
+            if start >= len(buf) and not eof:
+                chunk = fh.read(1 << 16)
+                if chunk:
+                    buf += chunk
+                    continue
+                eof = True
+            if start >= len(buf):
+                return "blank", None
+            try:
+                obj, end = dec.raw_decode(buf, start)
+            except (ValueError, RecursionError):
+                if eof:
+                    return "other", None
+                chunk = fh.read(1 << 16)
+                if not chunk:
+                    eof = True
+                buf += chunk
+                continue
+            # first value decoded; it is a whole document only if the rest is whitespace
+            while True:
+                if buf[end:].strip():
+                    return "other", None
+                chunk = fh.read(1 << 16)
+                if not chunk:
+                    return "whole", obj
+                buf = buf[end:]
+                end = 0
+                buf += chunk

@@ -7,7 +7,7 @@ import os
 import sys
 from typing import Any, Dict, List, Optional
 
-from .engine import (EXIT_ERROR, PATTERNS, __version__, analyze_file, evaluate_budget, format_ledger,
+from .engine import (EXIT_ERROR, PATTERNS, __version__, analyze_file, evaluate_budget, load_baseline, compare_baseline, BaselineError, format_ledger,
                          iter_trace_files, summarize_results)
 
 EXIT_WARN = 1
@@ -44,6 +44,7 @@ def _add_inputs(p: argparse.ArgumentParser) -> None:
 
 
 def _add_budget(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--baseline", help="saved ledger JSON; fail only when waste or loop findings grew versus it")
     p.add_argument("--max-waste-pct", type=float, help="fail if wasted-step percentage exceeds this")
     p.add_argument("--max-wasted-steps", type=int, help="fail if wasted steps exceed this")
     p.add_argument("--max-wasted-tokens", type=int, help="fail if wasted tokens exceed this")
@@ -68,8 +69,49 @@ def _write_json(path: Optional[str], obj: Any) -> None:
         return
     parent = os.path.dirname(os.path.abspath(path))
     os.makedirs(parent, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write(json.dumps(obj, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
+    _atomic_write_text(path, json.dumps(obj, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
+
+
+def _guard_output_path(path):
+    """Refuse a relative output path that leaves the current directory, either through
+    '..' or through a symlinked directory, so a hostile name cannot write outside the
+    output directory. Absolute paths are an explicit choice by the caller and allowed."""
+    p = os.fspath(path)
+    if os.path.isabs(p):
+        return
+    root = os.path.realpath(os.getcwd())
+    target = os.path.realpath(os.path.abspath(p))
+    if target != root and not target.startswith(root + os.sep):
+        raise OSError("output path %r resolves outside the current directory %r (use an absolute path to write elsewhere)" % (p, root))
+
+
+def _atomic_write_text(path: str, text: str) -> None:
+    """Write text to a temp file in the same directory, then os.replace it into place,
+    so a failed write (disk full, I/O error, permission) never leaves a partial file.
+    The temp file is removed on failure."""
+    _guard_output_path(path)
+    import tempfile
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".%s." % os.path.basename(path), suffix=".tmp", dir=parent or ".")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        try:
+            mode = os.stat(path).st_mode & 0o777
+        except OSError:
+            cur = os.umask(0)
+            os.umask(cur)
+            mode = 0o666 & ~cur
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _unreadable(results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -82,8 +124,32 @@ def _report_unreadable(unreadable: List[Dict[str, Any]]) -> int:
     for r in unreadable:
         first = (r.get("parse_warnings") or [{}])[0]
         print("loop-ledger: error: could not read any trace steps from %s (%s)" % (
-            r.get("source") or "input", first.get("message", "unrecognized format")), file=sys.stderr)
+            r.get("source") or "input", (first.get("message", "unrecognized format") if isinstance(first, dict) else getattr(first, "message", "unrecognized format"))), file=sys.stderr)
     return EXIT_ERROR if unreadable else 0
+
+
+
+def _apply_baseline(a, current, b):
+    """With --baseline, the exit status depends only on growth versus the baseline."""
+    path = getattr(a, "baseline", None)
+    if not path:
+        return None
+    base = load_baseline(path)
+    cur = current
+    if not (isinstance(cur, dict) and "patterns" in cur):
+        cur = current
+    regs, imps = compare_baseline(cur, base)
+    b["baseline"] = {"path": path, "regressions": regs, "improvements": imps}
+    if regs:
+        b["verdict"], b["exit_code"] = "FAIL", 2
+        b["violations"] = list(b["violations"]) + regs
+    else:
+        b["verdict"], b["exit_code"] = "PASS", 0
+    if not getattr(a, "json", False):
+        print("baseline %s: %s" % (path, "REGRESSED" if regs else "no regression"))
+        for x in imps:
+            print("  improved: " + x)
+    return b["exit_code"]
 
 
 def cmd_analyze(a: argparse.Namespace) -> int:
@@ -112,6 +178,7 @@ def cmd_budget(a: argparse.Namespace) -> int:
         return _report_unreadable(unreadable)
     target = results[0] if len(results) == 1 else summarize_results(results)
     b = _budget(a, target)
+    base_code = _apply_baseline(a, target, b)
     if a.json:
         _print_json({"budget": b, "summary": summarize_results(results)})
     else:
@@ -124,8 +191,8 @@ def cmd_budget(a: argparse.Namespace) -> int:
         for v in b["warnings"]:
             print("  WARN: " + v)
     if a.warn_ok and b["exit_code"] == EXIT_WARN:
-        return 0
-    return b["exit_code"]
+        return 0 if base_code is None else base_code
+    return b["exit_code"] if base_code is None else base_code
 
 
 def build_parser() -> argparse.ArgumentParser:
